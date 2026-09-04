@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: tar.gz
+          - os: macos-latest
+            archive: tar.gz
+          - os: windows-latest
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      - run: cargo build --release --locked
+      - name: Package Unix binary
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/toolseal dist/toolseal
+          tar -C dist -czf "toolseal-${{ runner.os }}-${{ runner.arch }}.tar.gz" toolseal
+      - name: Package Windows binary
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/toolseal.exe dist/toolseal.exe
+          Compress-Archive -Path dist/toolseal.exe -DestinationPath "toolseal-${{ runner.os }}-${{ runner.arch }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolseal-${{ runner.os }}-${{ runner.arch }}
+          path: toolseal-*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: toolseal-*
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" toolseal-* --title "ToolSeal ${GITHUB_REF_NAME}" --notes-file RELEASE_NOTES_v0.1.0.md

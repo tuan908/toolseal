@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240" role="img" aria-labelledby="title desc">
+  <title id="title">ToolSeal</title>
+  <desc id="desc">Minimal lock-and-seal mark for ToolSeal.</desc>
+  <rect width="240" height="240" rx="48" fill="#0b0f14"/>
+  <circle cx="120" cy="120" r="72" fill="none" stroke="#d8dee9" stroke-width="10"/>
+  <path d="M88 111v-18c0-21 13-37 32-37s32 16 32 37v18" fill="none" stroke="#d8dee9" stroke-width="11" stroke-linecap="round"/>
+  <rect x="77" y="105" width="86" height="66" rx="16" fill="#d8dee9"/>
+  <circle cx="120" cy="135" r="9" fill="#0b0f14"/>
+  <path d="M120 144v12" stroke="#0b0f14" stroke-width="8" stroke-linecap="round"/>
+  <path d="M170 66l8 8 16-18" fill="none" stroke="#7ee787" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1270" height="760" viewBox="0 0 1270 760" role="img" aria-labelledby="title desc">
+  <title id="title">ToolSeal detects MCP capability drift</title>
+  <desc id="desc">Terminal example showing an added delete_file tool and changed read_file description.</desc>
+  <rect width="1270" height="760" fill="#0b0f14"/>
+  <text x="88" y="88" fill="#f0f3f6" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="30" font-weight="700">ToolSeal</text>
+  <text x="88" y="136" fill="#f0f3f6" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="42" font-weight="700">See capability drift before you accept it</text>
+  <text x="88" y="176" fill="#8b949e" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="20">A lockfile for MCP server capabilities</text>
+
+  <rect x="88" y="220" width="1094" height="450" rx="18" fill="#111820" stroke="#30363d" stroke-width="2"/>
+  <rect x="88" y="220" width="1094" height="52" rx="18" fill="#161b22"/>
+  <rect x="88" y="254" width="1094" height="18" fill="#161b22"/>
+  <circle cx="122" cy="246" r="7" fill="#ff7b72"/>
+  <circle cx="146" cy="246" r="7" fill="#d29922"/>
+  <circle cx="170" cy="246" r="7" fill="#7ee787"/>
+  <text x="635" y="253" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15">toolseal</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22">
+    <text x="126" y="322" fill="#8b949e">$</text>
+    <text x="151" y="322" fill="#f0f3f6">toolseal verify examples/changed-catalog.json</text>
+    <text x="126" y="374" fill="#ff7b72">✗ Capability drift detected</text>
+    <text x="126" y="420" fill="#8b949e">Added:</text>
+    <text x="126" y="458" fill="#7ee787">+ delete_file</text>
+    <text x="126" y="504" fill="#8b949e">Changed:</text>
+    <text x="126" y="542" fill="#d29922">~ read_file (description)</text>
+    <text x="126" y="598" fill="#8b949e">Expected: sha256:704896233ead…</text>
+    <text x="126" y="636" fill="#8b949e">Observed: sha256:0a2f27b3d4a6…</text>
+  </g>
+
+  <text x="1182" y="718" text-anchor="end" fill="#6e7681" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="16">toolseal/catalog/v1 · drift exits 2</text>
+</svg>
