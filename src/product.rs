@@ -1,12 +1,12 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::{collections::BTreeSet, fmt};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{CATALOG_FORMAT, FingerprintError, fingerprint_tools, normalize_tools};
+use crate::{
+    CATALOG_FORMAT, FingerprintError, NamedTool, fingerprint_sorted, fingerprint_values,
+    normalize_tools, sorted_tools,
+};
 
 pub const LOCKFILE_VERSION: u32 = 1;
 
@@ -108,12 +108,12 @@ pub fn parse_catalog(input: &str) -> Result<Vec<Value>, ToolSealError> {
     let value: Value = serde_json::from_str(input)?;
     let tools = match value {
         Value::Array(tools) => tools,
-        Value::Object(object) => {
-            if let Some(Value::Array(tools)) = object.get("tools") {
-                tools.clone()
-            } else if let Some(Value::Object(result)) = object.get("result") {
-                match result.get("tools") {
-                    Some(Value::Array(tools)) => tools.clone(),
+        Value::Object(mut object) => {
+            if let Some(Value::Array(tools)) = object.remove("tools") {
+                tools
+            } else if let Some(Value::Object(mut result)) = object.remove("result") {
+                match result.remove("tools") {
+                    Some(Value::Array(tools)) => tools,
                     _ => {
                         return Err(ToolSealError::InvalidCatalog(
                             "JSON-RPC result does not contain a tools array",
@@ -133,12 +133,17 @@ pub fn parse_catalog(input: &str) -> Result<Vec<Value>, ToolSealError> {
         }
     };
 
-    Ok(normalize_tools(&tools)?)
+    Ok(normalize_tools(tools)?)
 }
 
 pub fn create_lock(tools: &[Value]) -> Result<ToolSealLock, ToolSealError> {
+    create_lock_owned(tools.to_vec())
+}
+
+/// Build a lock from an owned catalog without cloning the tool snapshot.
+pub fn create_lock_owned(tools: Vec<Value>) -> Result<ToolSealLock, ToolSealError> {
     let tools = normalize_tools(tools)?;
-    let fingerprint = fingerprint_tools(&tools)?;
+    let fingerprint = fingerprint_values(&tools)?;
 
     Ok(ToolSealLock {
         lock_version: LOCKFILE_VERSION,
@@ -159,62 +164,149 @@ pub fn verify_lock(
     lock: &ToolSealLock,
     observed_tools: &[Value],
 ) -> Result<Verification, ToolSealError> {
-    validate_lock(lock)?;
-    let observed_tools = normalize_tools(observed_tools)?;
-    let observed = fingerprint_tools(&observed_tools)?.prefixed_digest();
-    let diff = diff_catalogs(&lock.tools, &observed_tools)?;
+    PreparedLock::new(lock)?.verify(observed_tools)
+}
 
-    Ok(Verification {
-        matches: lock.fingerprint == observed && diff.is_empty(),
-        expected_fingerprint: lock.fingerprint.clone(),
-        observed_fingerprint: observed,
-        diff,
-    })
+/// A validated, borrowed lock for checking multiple observed catalogs.
+/// The original lock is immutable for the lifetime of this handle.
+pub struct PreparedLock<'a> {
+    fingerprint: &'a str,
+    baseline: Vec<NamedTool<'a>>,
+}
+
+impl<'a> PreparedLock<'a> {
+    pub fn new(lock: &'a ToolSealLock) -> Result<Self, ToolSealError> {
+        let baseline = validate_lock(lock)?;
+        Ok(Self {
+            fingerprint: &lock.fingerprint,
+            baseline,
+        })
+    }
+
+    pub fn verify(&self, observed_tools: &[Value]) -> Result<Verification, ToolSealError> {
+        let observed_tools = sorted_tools(observed_tools)?;
+        let (diff, identical_bytes) = diff_sorted(&self.baseline, &observed_tools, true);
+        // Reuse only the verified lock digest, and only for identical v1 bytes.
+        // A semantic diff alone cannot distinguish 0.0 from -0.0.
+        let observed = if identical_bytes {
+            self.fingerprint.to_owned()
+        } else {
+            fingerprint_sorted(&observed_tools)?.prefixed_digest()
+        };
+        Ok(Verification {
+            matches: self.fingerprint == observed && diff.is_empty(),
+            expected_fingerprint: self.fingerprint.to_owned(),
+            observed_fingerprint: observed,
+            diff,
+        })
+    }
 }
 
 pub fn diff_catalogs(
     baseline_tools: &[Value],
     observed_tools: &[Value],
 ) -> Result<CatalogDiff, ToolSealError> {
-    let baseline = tools_by_name(&normalize_tools(baseline_tools)?)?;
-    let observed = tools_by_name(&normalize_tools(observed_tools)?)?;
-
-    let baseline_names = baseline.keys().cloned().collect::<BTreeSet<_>>();
-    let observed_names = observed.keys().cloned().collect::<BTreeSet<_>>();
-
-    let added = observed_names
-        .difference(&baseline_names)
-        .cloned()
-        .collect::<Vec<_>>();
-    let removed = baseline_names
-        .difference(&observed_names)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let mut changed = Vec::new();
-    for name in baseline_names.intersection(&observed_names) {
-        let baseline_tool = baseline
-            .get(name)
-            .expect("intersection key exists in baseline");
-        let observed_tool = observed
-            .get(name)
-            .expect("intersection key exists in observed");
-        if baseline_tool != observed_tool {
-            changed.push(ChangedTool {
-                name: name.clone(),
-                fields: changed_top_level_fields(baseline_tool, observed_tool),
-            });
-        }
-    }
-
-    Ok(CatalogDiff {
-        added,
-        removed,
-        changed,
-    })
+    Ok(diff_sorted(
+        &sorted_tools(baseline_tools)?,
+        &sorted_tools(observed_tools)?,
+        false,
+    )
+    .0)
 }
 
-fn validate_lock(lock: &ToolSealLock) -> Result<(), ToolSealError> {
+fn diff_sorted(
+    baseline: &[NamedTool<'_>],
+    observed: &[NamedTool<'_>],
+    verify: bool,
+) -> (CatalogDiff, bool) {
+    let mut identical = verify && baseline.len() == observed.len();
+    let mut result = CatalogDiff {
+        added: Vec::new(),
+        removed: Vec::new(),
+        changed: Vec::new(),
+    };
+    let (mut before, mut after) = (baseline.iter().peekable(), observed.iter().peekable());
+    while let (Some(&(old_name, old_tool)), Some(&(new_name, new_tool))) =
+        (before.peek().copied(), after.peek().copied())
+    {
+        use std::cmp::Ordering;
+        match old_name.cmp(new_name) {
+            Ordering::Less => {
+                identical = false;
+                result.removed.push(old_name.to_owned());
+                before.next();
+            }
+            Ordering::Greater => {
+                identical = false;
+                result.added.push(new_name.to_owned());
+                after.next();
+            }
+            Ordering::Equal => {
+                if identical && canonical_eq(old_tool, new_tool) {
+                    before.next();
+                    after.next();
+                    continue;
+                }
+                identical = false;
+                if old_tool != new_tool {
+                    result.changed.push(ChangedTool {
+                        name: old_name.to_owned(),
+                        fields: changed_top_level_fields(old_tool, new_tool),
+                    });
+                }
+                before.next();
+                after.next();
+            }
+        }
+    }
+    result
+        .removed
+        .extend(before.map(|(name, _)| (*name).to_owned()));
+    result
+        .added
+        .extend(after.map(|(name, _)| (*name).to_owned()));
+    (result, identical)
+}
+
+// Compare the JSON values that the v1 serializer represents with the same bytes.
+fn canonical_eq(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Object(left), Value::Object(right)) => {
+            if left.len() != right.len() {
+                return false;
+            }
+            for ((lk, lv), (rk, rv)) in left.iter().zip(right) {
+                if lk != rk {
+                    // serde_json can preserve input order in dependent builds.
+                    return left
+                        .iter()
+                        .all(|(k, l)| right.get(k).is_some_and(|r| canonical_eq(l, r)));
+                }
+                if !canonical_eq(lv, rv) {
+                    return false;
+                }
+            }
+            true
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(l, r)| canonical_eq(l, r))
+        }
+        (Value::Number(left), Value::Number(right)) => {
+            // For equal default serde_json Numbers, signed float zero is the
+            // only representational ambiguity. Under arbitrary_precision,
+            // Number equality already compares the stored number string.
+            left == right
+                && (!left.is_f64()
+                    || left.as_f64().map(f64::to_bits) == right.as_f64().map(f64::to_bits))
+        }
+        (Value::String(left), Value::String(right)) => left == right,
+        (Value::Bool(left), Value::Bool(right)) => left == right,
+        (Value::Null, Value::Null) => true,
+        _ => false,
+    }
+}
+
+fn validate_lock(lock: &ToolSealLock) -> Result<Vec<NamedTool<'_>>, ToolSealError> {
     if lock.lock_version != LOCKFILE_VERSION {
         return Err(ToolSealError::UnsupportedLockVersion(lock.lock_version));
     }
@@ -229,26 +321,15 @@ fn validate_lock(lock: &ToolSealLock) -> Result<(), ToolSealError> {
         ));
     }
 
-    let normalized = normalize_tools(&lock.tools)?;
-    let fingerprint = fingerprint_tools(&normalized)?.prefixed_digest();
+    let sorted = sorted_tools(&lock.tools)?;
+    let fingerprint = fingerprint_sorted(&sorted)?.prefixed_digest();
     if fingerprint != lock.fingerprint {
         return Err(ToolSealError::InvalidLock(
             "stored fingerprint does not match the stored tool catalog".to_string(),
         ));
     }
 
-    Ok(())
-}
-
-fn tools_by_name(tools: &[Value]) -> Result<BTreeMap<String, Value>, ToolSealError> {
-    let mut result = BTreeMap::new();
-    for (index, tool) in tools.iter().enumerate() {
-        let Some(name) = tool.get("name").and_then(Value::as_str) else {
-            return Err(FingerprintError::MissingToolName { index }.into());
-        };
-        result.insert(name.to_string(), tool.clone());
-    }
-    Ok(result)
+    Ok(sorted)
 }
 
 fn changed_top_level_fields(baseline: &Value, observed: &Value) -> Vec<String> {
@@ -260,11 +341,11 @@ fn changed_top_level_fields(baseline: &Value, observed: &Value) -> Vec<String> {
         .keys()
         .chain(observed.keys())
         .filter(|key| key.as_str() != "name")
-        .cloned()
         .collect::<BTreeSet<_>>();
 
     keys.into_iter()
-        .filter(|key| baseline.get(key) != observed.get(key))
+        .filter(|key| baseline.get(*key) != observed.get(*key))
+        .cloned()
         .collect()
 }
 

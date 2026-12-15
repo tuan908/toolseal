@@ -1,8 +1,14 @@
-use std::{env, error::Error, fs, io, process};
+use std::{
+    env,
+    error::Error,
+    fs,
+    io::{self, Write},
+    process,
+};
 
 use toolseal::{
-    CatalogDiff, ToolSealLock, create_lock, diff_catalogs, fingerprint_tools, parse_catalog,
-    parse_lock, verify_lock,
+    CatalogDiff, PreparedLock, ToolSealError, ToolSealLock, Verification, create_lock_owned,
+    diff_catalogs, fingerprint_values, parse_catalog, parse_lock, verify_lock,
 };
 
 fn main() {
@@ -15,7 +21,7 @@ fn main() {
     }
 }
 
-fn run() -> Result<i32, Box<dyn Error>> {
+fn run() -> Result<i32, Box<dyn Error + Send + Sync>> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let Some(command) = args.first().map(String::as_str) else {
         print_usage();
@@ -39,11 +45,11 @@ fn run() -> Result<i32, Box<dyn Error>> {
     }
 }
 
-fn inspect(args: &[String]) -> Result<i32, Box<dyn Error>> {
+fn inspect(args: &[String]) -> Result<i32, Box<dyn Error + Send + Sync>> {
     let path = required_catalog_path(args, "inspect")?;
     reject_extra_args(args, 1, "inspect")?;
     let tools = read_catalog(path)?;
-    let fingerprint = fingerprint_tools(&tools)?;
+    let fingerprint = fingerprint_values(&tools)?;
 
     println!("Format:      {}", fingerprint.format);
     println!("Tools:       {}", fingerprint.tool_count);
@@ -51,13 +57,13 @@ fn inspect(args: &[String]) -> Result<i32, Box<dyn Error>> {
     Ok(0)
 }
 
-fn lock(args: &[String]) -> Result<i32, Box<dyn Error>> {
+fn lock(args: &[String]) -> Result<i32, Box<dyn Error + Send + Sync>> {
     let path = required_catalog_path(args, "lock")?;
     let output = option_value(args, "--output")?.unwrap_or("toolseal.lock");
     reject_known_options_only(args, 1, &["--output"])?;
 
     let tools = read_catalog(path)?;
-    let lock = create_lock(&tools)?;
+    let lock = create_lock_owned(tools)?;
     write_lock(output, &lock)?;
 
     println!("✓ Locked {} declared capabilities", lock.tool_count);
@@ -66,7 +72,7 @@ fn lock(args: &[String]) -> Result<i32, Box<dyn Error>> {
     Ok(0)
 }
 
-fn verify(args: &[String]) -> Result<i32, Box<dyn Error>> {
+fn verify(args: &[String]) -> Result<i32, Box<dyn Error + Send + Sync>> {
     let path = required_catalog_path(args, "verify")?;
     let expected = option_value(args, "--expected")?;
     let lock_path = option_value(args, "--lock")?;
@@ -76,9 +82,9 @@ fn verify(args: &[String]) -> Result<i32, Box<dyn Error>> {
         return Err(invalid_input("verify accepts either --expected or --lock, not both").into());
     }
 
-    let tools = read_catalog(path)?;
     if let Some(expected) = expected {
-        let observed = fingerprint_tools(&tools)?.prefixed_digest();
+        let tools = read_catalog(path)?;
+        let observed = fingerprint_values(&tools)?.prefixed_digest();
         if expected == observed {
             println!("✓ Declared capabilities verified");
             println!("Fingerprint: {observed}");
@@ -92,10 +98,9 @@ fn verify(args: &[String]) -> Result<i32, Box<dyn Error>> {
     }
 
     let lock_path = lock_path.unwrap_or("toolseal.lock");
-    let lock = read_lock(lock_path)?;
-    let verification = verify_lock(&lock, &tools)?;
+    let (tool_count, verification) = verify_files(path, lock_path)?;
     if verification.matches {
-        println!("✓ {} declared capabilities verified", lock.tool_count);
+        println!("✓ {} declared capabilities verified", tool_count);
         println!("Fingerprint: {}", verification.observed_fingerprint);
         return Ok(0);
     }
@@ -107,7 +112,59 @@ fn verify(args: &[String]) -> Result<i32, Box<dyn Error>> {
     Ok(2)
 }
 
-fn diff(args: &[String]) -> Result<i32, Box<dyn Error>> {
+fn verify_files(
+    path: &str,
+    lock_path: &str,
+) -> Result<(usize, Verification), Box<dyn Error + Send + Sync>> {
+    if env::var_os("TOOLSEAL_VERIFY_SERIAL").as_deref() != Some(std::ffi::OsStr::new("1"))
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+        && both_large_regular_files(path, lock_path)
+    {
+        return std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || read_catalog(path));
+            match worker {
+                Ok(worker) => {
+                    let read = || {
+                        worker
+                            .join()
+                            .map_err(|_| io::Error::other("catalog reader panicked"))?
+                    };
+                    match load_verification_lock(lock_path) {
+                        Ok(lock) => {
+                            let prepared = PreparedLock::new(&lock);
+                            let tools = read()?;
+                            Ok((lock.tool_count, prepared?.verify(&tools)?))
+                        }
+                        Err(error) => {
+                            read()?;
+                            Err(error)
+                        }
+                    }
+                }
+                Err(_) => {
+                    let tools = read_catalog(path)?;
+                    let lock = load_verification_lock(lock_path)?;
+                    Ok((lock.tool_count, verify_lock(&lock, &tools)?))
+                }
+            }
+        });
+    }
+    let tools = read_catalog(path)?;
+    let lock = load_verification_lock(lock_path)?;
+    Ok((lock.tool_count, verify_lock(&lock, &tools)?))
+}
+
+fn load_verification_lock(path: &str) -> Result<ToolSealLock, Box<dyn Error + Send + Sync>> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?).map_err(ToolSealError::from)?)
+}
+
+fn both_large_regular_files(a: &str, b: &str) -> bool {
+    [a, b]
+        .iter()
+        .all(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() >= 8 * 1024 * 1024))
+}
+
+fn diff(args: &[String]) -> Result<i32, Box<dyn Error + Send + Sync>> {
     let path = required_catalog_path(args, "diff")?;
     let lock_path = option_value(args, "--lock")?.unwrap_or("toolseal.lock");
     reject_known_options_only(args, 1, &["--lock"])?;
@@ -124,20 +181,21 @@ fn diff(args: &[String]) -> Result<i32, Box<dyn Error>> {
     Ok(2)
 }
 
-fn read_catalog(path: &str) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+fn read_catalog(path: &str) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
     let input = fs::read_to_string(path)?;
     Ok(parse_catalog(&input)?)
 }
 
-fn read_lock(path: &str) -> Result<ToolSealLock, Box<dyn Error>> {
+fn read_lock(path: &str) -> Result<ToolSealLock, Box<dyn Error + Send + Sync>> {
     let input = fs::read_to_string(path)?;
     Ok(parse_lock(&input)?)
 }
 
-fn write_lock(path: &str, lock: &ToolSealLock) -> Result<(), Box<dyn Error>> {
-    let mut encoded = serde_json::to_string_pretty(lock)?;
-    encoded.push('\n');
-    fs::write(path, encoded)?;
+fn write_lock(path: &str, lock: &ToolSealLock) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut output = io::BufWriter::new(fs::File::create(path)?);
+    serde_json::to_writer_pretty(&mut output, lock)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
     Ok(())
 }
 
