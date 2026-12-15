@@ -118,3 +118,13 @@ See [THREAT_MODEL.md](./THREAT_MODEL.md) and [SECURITY.md](./SECURITY.md).
 - [Release notes](./RELEASE_NOTES_v0.1.0.md)
 
 Workspace MCP is the first real integration and exposes an additive ToolSeal fingerprint without changing its legacy catalog identity. Blockchain registries, reputation, execution receipts, policy engines, and multi-chain abstractions remain outside the core MVP.
+
+See [BENCHMARKS.md](BENCHMARKS.md) to reproduce the speed and memory measurements.
+
+Without `--expected`, `verify` can parse the catalog while it validates the
+lock when both inputs are regular files of at least 8 MiB and more than one
+CPU is available. Set `TOOLSEAL_VERIFY_SERIAL=1` to use one thread.
+
+Library callers that verify several catalogs against the same immutable
+`ToolSealLock` can use `PreparedLock::new(&lock)` once and call
+`prepared.verify(&observed)` for each catalog.
